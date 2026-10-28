@@ -708,7 +708,7 @@
   // ===================================================================
   const RESERVE_API = 'https://brunchareafr.onrender.com/api/reservations';
   const THEFORK_URL = 'https://www.thefork.fr/restaurant/brunch-area-r850497';
-  const RESA_LEAD_MIN = 60;   // délai mini avant une résa le jour même
+  const RESA_LEAD_MIN = 0;    // aucun délai le jour même : on propose le prochain créneau (pas de 30 min)
   const RESA_STEP = 30;       // pas des créneaux de résa (min)
   const RESA_MAX_PEOPLE = 12; // au-delà : appeler le resto
   const RESA_MIN_PEOPLE = 5;  // en dessous : pas de réservation, venir directement sur place
