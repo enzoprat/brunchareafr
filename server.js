@@ -10,6 +10,7 @@
    - Page de suivi des commandes           : GET  /admin?key=...
    ============================================================ */
 
+const fs = require('fs');
 const path = require('path');
 const express = require('express');
 const webpush = require('web-push');
@@ -546,9 +547,161 @@ function toEntry(r) {
   return null;
 }
 
+/* ============================================================
+   Analytics du dashboard (statistiques + base clients)
+   ============================================================ */
+function money2(n) { return (Number(n) || 0).toFixed(2).replace('.', ',') + ' €'; }
+function shortDate(dk) { return dk.slice(8, 10) + '/' + dk.slice(5, 7) + '/' + dk.slice(0, 4); }
+function addDaysKey(dk, n) { const d = new Date(dk + 'T12:00:00Z'); d.setUTCDate(d.getUTCDate() + n); return d.toISOString().slice(0, 10); }
+function monthLabel(ym) {
+  const d = new Date(ym + '-01T12:00:00Z');
+  const t = d.toLocaleDateString('fr-FR', { timeZone: 'UTC', month: 'short', year: '2-digit' });
+  return t.charAt(0).toUpperCase() + t.slice(1);
+}
+
+/* Rassemble toutes les données en commandes + réservations normalisées */
+function collectData() {
+  const all = store.list(new Date(0).toISOString());
+  const orders = [], resas = [];
+  all.forEach(function (r) {
+    if (r.kind === 'order' && r.order) {
+      orders.push({ dk: dayKey(r.order.pickupAt || r.at), total: Number(r.order.total) || 0, cust: r.order.customer || {} });
+    } else if (r.kind === 'resa' && r.resa) {
+      resas.push({ dk: dayKey(r.resa.when || r.at), people: parseInt(r.resa.people, 10) || 0, cust: r.resa.customer || {} });
+    }
+  });
+  return { orders: orders, resas: resas };
+}
+
+/* Vue Statistiques : CA, panier moyen, couverts par période + graphe mensuel */
+function renderStats() {
+  const d = collectData();
+  const todayKey = dayKey(new Date().toISOString());
+  const dow = (new Date(todayKey + 'T12:00:00Z').getUTCDay() + 6) % 7; // 0 = lundi
+  const weekStart = addDaysKey(todayKey, -dow), weekEnd = addDaysKey(weekStart, 6);
+  const monthPrefix = todayKey.slice(0, 7);
+
+  function agg(ok) {
+    const o = d.orders.filter(function (x) { return ok(x.dk); });
+    const r = d.resas.filter(function (x) { return ok(x.dk); });
+    const ca = o.reduce(function (s, x) { return s + x.total; }, 0);
+    const couv = r.reduce(function (s, x) { return s + x.people; }, 0);
+    return { nbCmd: o.length, ca: ca, nbResa: r.length, couv: couv, panier: o.length ? ca / o.length : 0 };
+  }
+  const tot = agg(function () { return true; });
+  const moi = agg(function (dk) { return dk.slice(0, 7) === monthPrefix; });
+  const sem = agg(function (dk) { return dk >= weekStart && dk <= weekEnd; });
+  const jour = agg(function (dk) { return dk === todayKey; });
+
+  // Couverts par mois sur les 6 derniers mois
+  const months = []; let m = monthPrefix;
+  for (let i = 0; i < 6; i++) { months.unshift(m); const dd = new Date(m + '-01T12:00:00Z'); dd.setUTCMonth(dd.getUTCMonth() - 1); m = dd.toISOString().slice(0, 7); }
+  const byMonth = {};
+  d.resas.forEach(function (x) { const k = x.dk.slice(0, 7); byMonth[k] = (byMonth[k] || 0) + x.people; });
+  const maxM = Math.max.apply(null, [1].concat(months.map(function (k) { return byMonth[k] || 0; })));
+  const bars = months.map(function (k) {
+    const v = byMonth[k] || 0; const h = Math.round(v / maxM * 100);
+    return '<div class="barcol"><div class="barv">' + v + '</div><div class="bar2" style="height:' + Math.max(3, h) + '%"></div><div class="barl">' + monthLabel(k) + '</div></div>';
+  }).join('');
+
+  const tile = function (val, label, sub) { return '<div class="kpi"><div class="kpi__v">' + val + '</div><div class="kpi__l">' + label + '</div>' + (sub ? '<div class="kpi__s">' + sub + '</div>' : '') + '</div>'; };
+  const prow = function (name, a) { return '<tr><td>' + name + '</td><td class="num">' + a.nbCmd + '</td><td class="num">' + money2(a.ca) + '</td><td class="num">' + a.nbResa + '</td><td class="num">' + a.couv + '</td></tr>'; };
+
+  return '<div class="kpis">' +
+      tile(money2(tot.ca), 'Chiffre d\'affaires', tot.nbCmd + ' commande' + (tot.nbCmd > 1 ? 's' : '')) +
+      tile(money2(tot.panier), 'Panier moyen', 'par commande') +
+      tile(String(tot.couv), 'Couverts (total)', tot.nbResa + ' réservation' + (tot.nbResa > 1 ? 's' : '')) +
+    '</div>' +
+    '<h2 class="sec">Par période</h2><div class="tblwrap"><table class="tbl">' +
+      '<tr><th>Période</th><th class="num">Cmd</th><th class="num">CA</th><th class="num">Résa</th><th class="num">Couverts</th></tr>' +
+      prow('Aujourd\'hui', jour) + prow('Cette semaine', sem) + prow('Ce mois', moi) +
+      '<tr class="tot"><td>Total</td><td class="num">' + tot.nbCmd + '</td><td class="num">' + money2(tot.ca) + '</td><td class="num">' + tot.nbResa + '</td><td class="num">' + tot.couv + '</td></tr>' +
+    '</table></div>' +
+    '<h2 class="sec">Couverts par mois</h2><div class="chart">' + bars + '</div>';
+}
+
+/* Vue Clients : base agrégée (coordonnées, nb visites, total dépensé, dernière visite) */
+function renderClients() {
+  const d = collectData();
+  const map = {};
+  // Regroupement par téléphone en priorité : il est présent sur les commandes
+  // ET les réservations (l'email, lui, manque sur les commandes). Évite les doublons.
+  function keyOf(c) { return (c.phone && c.phone.replace(/\s/g, '')) || (c.email && c.email.toLowerCase().trim()) || (c.first && c.first.toLowerCase().trim()) || null; }
+  function touch(c, dk) {
+    const k = keyOf(c); if (!k) return null;
+    if (!map[k]) map[k] = { name: c.first || '', email: c.email || '', phone: c.phone || '', nbCmd: 0, nbResa: 0, total: 0, last: dk };
+    const e = map[k];
+    if (!e.name && c.first) e.name = c.first;
+    if (!e.email && c.email) e.email = c.email;
+    if (!e.phone && c.phone) e.phone = c.phone;
+    if (dk > e.last) e.last = dk;
+    return e;
+  }
+  d.orders.forEach(function (x) { const e = touch(x.cust, x.dk); if (e) { e.nbCmd++; e.total += x.total; } });
+  d.resas.forEach(function (x) { const e = touch(x.cust, x.dk); if (e) { e.nbResa++; } });
+  const clients = Object.keys(map).map(function (k) { return map[k]; })
+    .sort(function (a, b) { return a.last < b.last ? 1 : a.last > b.last ? -1 : 0; });
+  if (!clients.length) return '<p class="empty">Aucun client enregistré pour le moment.</p>';
+  const rows = clients.map(function (c) {
+    const tel = c.phone ? '<a href="tel:' + xmlEsc(c.phone.replace(/\s/g, '')) + '">' + xmlEsc(c.phone) + '</a>' : '<span class="muted">—</span>';
+    const mail = c.email ? '<a href="mailto:' + xmlEsc(c.email) + '">' + xmlEsc(c.email) + '</a>' : '<span class="muted">—</span>';
+    return '<tr><td><b>' + xmlEsc(c.name || '—') + '</b></td><td>' + tel + '</td><td class="mailc">' + mail + '</td>' +
+      '<td class="num">' + c.nbCmd + '</td><td class="num">' + c.nbResa + '</td><td class="num">' + money2(c.total) + '</td><td class="num">' + xmlEsc(shortDate(c.last)) + '</td></tr>';
+  }).join('');
+  return '<p class="hint">' + clients.length + ' client' + (clients.length > 1 ? 's' : '') + ' · regroupés par email, téléphone ou prénom. Trier : plus récents en haut.</p>' +
+    '<div class="tblwrap"><table class="tbl"><tr><th>Client</th><th>Tél</th><th>Email</th><th class="num">Cmd</th><th class="num">Résa</th><th class="num">Total</th><th class="num">Dernière</th></tr>' + rows + '</table></div>';
+}
+
+/* ============================================================
+   Sauvegarde : export manuel + email automatique quotidien (Brevo)
+   ============================================================ */
+function rawBackupData() {
+  try { return fs.readFileSync(store.DATA_FILE, 'utf8'); }
+  catch (e) { return JSON.stringify({ records: store.list(new Date(0).toISOString()) }); }
+}
+
+async function emailBackup() {
+  if (!MAIL.apiKey || !MAIL.fromEmail) return;
+  const to = process.env.BACKUP_EMAIL || MAIL.bcc || MAIL.fromEmail;
+  if (!to) return;
+  const data = rawBackupData();
+  const stampFr = new Date().toLocaleDateString('fr-FR', { timeZone: 'Europe/Paris' });
+  const fname = 'bruncharea-backup-' + new Date().toISOString().slice(0, 10) + '.json';
+  const payload = {
+    sender: { name: MAIL.fromName, email: MAIL.fromEmail },
+    to: [{ email: to }],
+    subject: '[Sauvegarde] Brunch Area — ' + stampFr,
+    textContent: 'Sauvegarde automatique des commandes et reservations Brunch Area (' + stampFr + ').\n' +
+      'Le fichier JSON en piece jointe est une copie de secours : conservez cet email.',
+    attachment: [{ content: Buffer.from(data, 'utf8').toString('base64'), name: fname }]
+  };
+  try {
+    const r = await fetch('https://api.brevo.com/v3/smtp/email', {
+      method: 'POST',
+      headers: { 'api-key': MAIL.apiKey, 'Content-Type': 'application/json', 'Accept': 'application/json' },
+      body: JSON.stringify(payload)
+    });
+    if (r.ok) console.log('[BACKUP] email envoyé à %s (%d octets)', to, data.length);
+    else console.error('[BACKUP] échec HTTP %d', r.status);
+  } catch (e) { console.error('[BACKUP] erreur réseau —', e.message); }
+}
+
+/* Export manuel immédiat (téléchargement du JSON) */
+app.get('/api/export', function (req, res) {
+  if (!adminAuth(req, res)) return;
+  res.set('Content-Type', 'application/json; charset=utf-8');
+  res.set('Content-Disposition', 'attachment; filename="bruncharea-backup-' + new Date().toISOString().slice(0, 10) + '.json"');
+  res.send(rawBackupData());
+});
+
+/* Programmation : 1re sauvegarde ~2 min après le démarrage, puis toutes les 24 h */
+setTimeout(emailBackup, 120000);
+setInterval(emailBackup, 24 * 3600 * 1000);
+
 app.get('/admin', function (req, res) {
   if (!adminAuth(req, res)) return;
   const qkey = req.query.key || ''; // clé à propager au manifest (app installée)
+  const view = ['stats', 'clients'].indexOf(req.query.view) >= 0 ? req.query.view : 'agenda';
   const days = Math.min(31, Math.max(1, parseInt(req.query.days, 10) || 7));
   // Affichage basé sur la DATE DE SERVICE (créneau), pas la date de création :
   // toutes les réservations/commandes à venir restent visibles jusqu'à leur jour,
@@ -614,6 +767,14 @@ app.get('/admin', function (req, res) {
     return '<section class="day"><h2>' + xmlEsc(dayTitle(g.iso)) + ' <span class="muted">(' + g.items.length + ')</span></h2>' + rows + '</section>';
   }).join('');
 
+  function navLink(v, label) {
+    return '<a class="navl' + (view === v ? ' on' : '') + '" href="/admin?view=' + v + (qkey ? '&key=' + encodeURIComponent(qkey) : '') + '">' + label + '</a>';
+  }
+  const exportHref = '/api/export' + (qkey ? '?key=' + encodeURIComponent(qkey) : '');
+  const body = view === 'stats' ? renderStats()
+    : view === 'clients' ? renderClients()
+    : (cards || '<p class="empty">Aucune commande ni réservation sur la période.</p>');
+
   res.send('<!doctype html><html lang="fr"><head><meta charset="utf-8">' +
     '<meta name="viewport" content="width=device-width,initial-scale=1">' +
     '<link rel="manifest" href="/manifest.webmanifest' + (qkey ? '?key=' + encodeURIComponent(qkey) : '') + '">' +
@@ -646,19 +807,43 @@ app.get('/admin', function (req, res) {
     '.reprint{background:#f0ecfb;color:var(--violet);font-size:18px;padding:8px 12px;line-height:1}' +
     '.muted{color:#999}.empty{text-align:center;color:#999;margin-top:40px}' +
     '.row__tel a{color:var(--violet);font-weight:600;text-decoration:none}' +
+    '.nav{display:flex;gap:6px;flex-wrap:wrap;margin:2px 0 4px}' +
+    '.navl{font-size:13px;font-weight:600;text-decoration:none;color:#555;background:#f0ecfb;padding:7px 12px;border-radius:10px}' +
+    '.navl.on{background:var(--violet);color:#fff}' +
+    '.kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px}' +
+    '.kpi{background:#fff;border-radius:14px;padding:14px 16px;box-shadow:0 1px 4px rgba(40,20,80,.06)}' +
+    '.kpi__v{font-size:24px;font-weight:800;color:var(--violet)}' +
+    '.kpi__l{font-size:13px;color:#444;margin-top:2px}.kpi__s{font-size:12px;color:#999;margin-top:1px}' +
+    'h2.sec{font-size:15px;margin:20px 4px 8px}' +
+    '.tblwrap{overflow-x:auto;-webkit-overflow-scrolling:touch}' +
+    '.tbl{width:100%;border-collapse:collapse;background:#fff;border-radius:12px;overflow:hidden;box-shadow:0 1px 4px rgba(40,20,80,.06);font-size:13px}' +
+    '.tbl th{font-size:11px;text-transform:uppercase;letter-spacing:.03em;color:#888;text-align:left;padding:9px 10px;border-bottom:1px solid #eee;white-space:nowrap}' +
+    '.tbl td{padding:9px 10px;border-bottom:1px solid #f2f0f8}' +
+    '.tbl td.num,.tbl th.num{text-align:right;white-space:nowrap}' +
+    '.tbl tr:last-child td{border-bottom:0}.tbl tr.tot td{font-weight:800;background:#faf8ff}' +
+    '.tbl a{color:var(--violet);text-decoration:none;font-weight:600}.tbl .mailc{max-width:190px;overflow:hidden;text-overflow:ellipsis}' +
+    '.chart{display:flex;gap:8px;align-items:flex-end;height:170px;background:#fff;border-radius:12px;padding:14px 12px;box-shadow:0 1px 4px rgba(40,20,80,.06)}' +
+    '.barcol{flex:1;display:flex;flex-direction:column;align-items:center;justify-content:flex-end;height:100%;gap:4px}' +
+    '.bar2{width:68%;background:linear-gradient(#9a7ce8,var(--violet));border-radius:6px 6px 0 0;min-height:3px}' +
+    '.barv{font-size:12px;font-weight:700;color:var(--violet)}.barl{font-size:11px;color:#777}' +
+    '.hint{font-size:13px;color:#777;margin:2px 0 12px}' +
     '</style></head><body>' +
     '<header><h1>Tableau de bord — ' + xmlEsc(SHOP.name) + '</h1>' +
-      '<div class="stats"><span class="stat"><b>' + nbOrders + '</b> commande' + (nbOrders > 1 ? 's' : '') + '</span>' +
-      '<span class="stat"><b>' + nbResa + '</b> réservation' + (nbResa > 1 ? 's' : '') + '</span>' +
-      '<span class="stat"><b>' + couverts + '</b> couverts</span>' +
-      '<span class="stat">file : <b>' + queue.length + '</b></span></div>' +
-      '<div class="bar"><button onclick="testPrint()">Ticket de test</button>' +
-      '<button class="sec" onclick="location.reload()">Actualiser</button>' +
-      '<button class="sec" onclick="setDays(7)">7 j</button>' +
-      '<button class="sec" onclick="setDays(31)">31 j</button>' +
-      '<button id="notifBtn" class="sec" onclick="enableNotifs()" style="display:none">🔔 Activer les notifications</button></div>' +
+      '<nav class="nav">' + navLink('agenda', 'Agenda') + navLink('stats', 'Statistiques') + navLink('clients', 'Clients') +
+        '<a class="navl" href="' + exportHref + '">⇩ Export</a></nav>' +
+      (view === 'agenda' ?
+        ('<div class="stats"><span class="stat"><b>' + nbOrders + '</b> commande' + (nbOrders > 1 ? 's' : '') + '</span>' +
+        '<span class="stat"><b>' + nbResa + '</b> réservation' + (nbResa > 1 ? 's' : '') + '</span>' +
+        '<span class="stat"><b>' + couverts + '</b> couverts</span>' +
+        '<span class="stat">file : <b>' + queue.length + '</b></span></div>' +
+        '<div class="bar"><button onclick="testPrint()">Ticket de test</button>' +
+        '<button class="sec" onclick="location.reload()">Actualiser</button>' +
+        '<button class="sec" onclick="setDays(7)">7 j</button>' +
+        '<button class="sec" onclick="setDays(31)">31 j</button>' +
+        '<button id="notifBtn" class="sec" onclick="enableNotifs()" style="display:none">🔔 Activer les notifications</button></div>')
+        : '') +
     '</header><main>' +
-    (cards || '<p class="empty">Aucune commande ni réservation sur la période.</p>') +
+    body +
     '</main><script>' +
     'var K=new URLSearchParams(location.search).get("key")||"";' +
     'function q(p){return p+(K?(p.indexOf("?")<0?"?":"&")+"key="+encodeURIComponent(K):"");}' +
